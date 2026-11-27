@@ -1,29 +1,98 @@
 # zinit
 
-[![Coverage Status](https://img.shields.io/codecov/c/github/ComixHe/zinit?style=flat-square&logo=codecov)](https://codecov.io/gh/ComixHe/zinit)
+A minimal, self-contained init for one Linux workload. It starts one workload,
+forwards signals to it or its process group, reaps orphans, rewrites signals and
+exit codes, handles the terminal and job control, and limits cleanup grace after
+the workload exits.
 
-> **Note:** this README was produced with AI assistance. Its claims were
-> checked against the implementation at the time of writing. The code is the
-> source of truth; report anything that has drifted.
+Static, no libc, and the supervision path uses no threads or
+dynamic allocation.
 
-A small init for Linux containers. It starts one workload, forwards signals to
-it (or its process group with `-g`), reaps orphans, rewrites signals and exit
-codes (`-r`, `-e`), handles the terminal and job control, and shuts down with a
-bounded grace period. Static, no libc, no threads, no allocation.
+The message-only crash reporter also uses fixed storage, the full stack-trace
+reporter uses Zig's debug facilities and may allocate while symbolizing a crash.
+
+## Goal and scope
+
+zinit covers the gap between a minimal PID 1 wrapper and a full service
+supervisor: policy-rich signal and lifecycle handling in one small, auditable
+binary. It supervises exactly one workload.
+
+It is not a multi-service supervisor, does not restart workloads, and does not
+manage cgroups, namespaces, health checks or dependencies.
+
+Use a service supervisor or the container runtime for those.
+
+It is also not a replacement for a general-purpose OS init such as systemd or OpenRC.
+
+## Why zinit
+
+- **Policy in one binary.** Signal rewriting, exit-code mapping, a parent-death
+  signal on the workload, process-group forwarding and bounded cleanup are
+  available without a supervisor runtime or a shell wrapper.
+- **Predictable footprint.** No libc, no heap allocation on the supervision
+  path, no supervisor threads, bounded event batches, a fixed descriptor set
+  that does not grow with descendants.
+- **Container and host/PTY use.** The same binary can run as PID 1, as a
+  subreaper below another init, or in an interactive shell with job control.
+- **Modern kernel semantics.** pidfd-backed process identity, preservation of
+  queued realtime signal payloads on direct delivery, monotonic cleanup
+  deadlines, and explicit capability fallbacks for older kernels.
+- **Small, self-contained delivery.** A static ELF with no runtime dependencies,
+  shipped with checksums, an SPDX SBOM and cosign bundles.
+
+## Public contract
+
+The public contract is the CLI, exit status, signal delivery, process scope,
+logging levels and limits documented in this file. Internal modules, syscall
+choices and fallback mechanisms are implementation details unless a documented
+behavior depends on them.
+
+If a kernel feature is unavailable, zinit must either preserve the documented
+behavior or emit a warning/fail as described, it must not silently change the
+contract.
+
+Behavioral changes require matching tests and release notes.
 
 ## Requirements
 
-- Zig, per `minimum_zig_version` in `build.zig.zon`
-- Linux
+### Runtime
 
-| Feature | Minimum kernel |
-| --- | --- |
-| Forwarding and reaping (`signalfd4`) | **2.6.27** |
-| Shutdown grace (`clock_gettime`) | 2.6.16 |
-| `-p` (`PR_SET_PDEATHSIG`) | 2.6.9 |
-| `-s` (`PR_SET_CHILD_SUBREAPER`) | **3.4** |
-| pidfd acceleration (`clone(CLONE_PIDFD)`) | 5.2 |
-| Group signalling through a pidfd (`PIDFD_SIGNAL_PROCESS_GROUP`) | 6.9 |
+zinit is a static Linux binary with no libc or other runtime dependencies.
+
+| Architecture | Minimum kernel target | Release status |
+| --- | --- | --- |
+| x86_64 | 2.6.27 | ReleaseSmall / ReleaseSafe |
+| aarch64 | 3.7 | ReleaseSmall / ReleaseSafe |
+| riscv64 | 4.15 | Cross-build only, no native runner |
+
+These are build-target minimums, not runtime support claims. Current E2E runs
+use modern kernels, compiling for an older target does not replace running the
+corresponding kernel.
+
+| Feature | Interface | Minimum |
+| --- | --- | --- |
+| `-p` parent-death signal | `PR_SET_PDEATHSIG` | 2.1.57 |
+| group signalling check | `waitid(P_PGID)` | 2.6.9 |
+| `-t` shutdown grace | `CLOCK_MONOTONIC` | 2.6.12 |
+| logging | `openat` | 2.6.16 |
+| `-s` orphan adoption | `PR_SET_CHILD_SUBREAPER` | 3.4 |
+| direct child signalling | `pidfd_send_signal` | 5.1 |
+| process handles | `clone(CLONE_PIDFD)` | 5.2 |
+| `-g` through a pidfd | `PIDFD_SIGNAL_PROCESS_GROUP` | 6.9 |
+
+The table lists feature-specific minimums only, baseline process, signal and
+terminal interfaces are not repeated here. A missing optional interface follows
+the documented fallback or warning path.
+
+### Development
+
+- Linux host for native builds and tests
+- Zig, per `minimum_zig_version` in [build.zig.zon](build.zig.zon)
+- A modern kernel (5.10+) for the current E2E harness
+- Podman for `zig build test-container`
+
+Cross-compilation is supported for Linux targets. It does not replace running
+the tests on the target kernel.
 
 ## Install
 
@@ -33,299 +102,224 @@ zig build -Doptimize=ReleaseSmall
 
 | Prefer | How |
 | --- | --- |
-| `COPY --from` in a Dockerfile | `ghcr.io/comixhe/zinit:<version>` — a `scratch` image, amd64/arm64/riscv64, the bare tag is size-optimized, `-safe` keeps Zig's runtime checks |
-| A file | release tarballs with `SHA256SUMS`, an SPDX SBOM and cosign bundles |
+| `COPY --from` in a Dockerfile | `ghcr.io/comixhe/zinit:<version>`, the bare tag is size-optimized, `-safe` keeps Zig's runtime checks |
+| A file | release archives with `SHA256SUMS`, an SPDX SBOM and cosign bundles |
+| Nix | `nix build github:ComixHe/zinit`, `#zinit-safe` selects the checked build |
 | Building | the checkout, as above |
+
+Replace `<version>` with `v` followed by `.version` from
+[build.zig.zon](build.zig.zon).
 
 ## Usage
 
-```bash
-zinit --help
+```text
+zinit [options] [--] <command> [args...]
 ```
 
 `--` is optional: the first non-option starts the command. Signals are numbers
-(`15`) or names (`TERM`, `SIGTERM`). `-p` and `-r` take standard signals only.
+(`15`) or names (`TERM`, `SIGTERM`). `-p` and `-r` accept standard signals only.
 
-| Variable | Equivalent | Values |
+| Option | Meaning |
+| --- | --- |
+| `-h`, `--help` | Print usage and exit |
+| `-V`, `--version` | Print the version and exit |
+| `--log-level <level>` | `error`, `warn`, `info` or `debug` |
+| `-p`, `--signal <sig>` | Set the main workload's Linux parent-death signal |
+| `-s`, `--subreaper` | Adopt orphans, PID 1 adopts implicitly, but the flag is still requested and may fail if denied |
+| `-n`, `--new-session` | Put the workload in a new session, TSTP/TTIN/TTOU become STOP |
+| `-g`, `--forward-group` | Forward signals to the workload's initial process group |
+| `-t`, `--shutdown-timeout <secs>` | Descendant cleanup grace after exit, default 5 |
+| `-r`, `--rewrite <OLD:NEW>` | Rewrite a forwarded signal, `NEW=0` drops it, repeatable |
+| `-e`, `--expect-exit <code>` | Map a child exit code to 0, repeatable |
+
+Environment variables:
+
+| Variable | Equivalent | Value |
 | --- | --- | --- |
-| `ZINIT_LOG_LEVEL` | `--log-level` | `error`, `warn`, `info`, `debug`, at most the build's ceiling |
+| `ZINIT_LOG_LEVEL` | `--log-level` | `error`, `warn`, `info`, `debug` |
 | `ZINIT_SUBREAPER` | `-s` | presence |
 | `ZINIT_SHUTDOWN_TIMEOUT` | `-t` | seconds |
 | `ZINIT_TRACING_CHILD` | `-Dtracing-child` | `ON` / `OFF` |
 
-### Logging
-
-One line per event on stderr, colour only on a terminal, no timestamp.
-
-| Level | Prints |
-| --- | --- |
-| `error` | zinit cannot continue: usage, `clone`/`fork`/`signalfd`/`waitpid`/`execve` |
-| `warn` | A setup did not take effect, or a boundary was hit: not a subreaper, terminal/job-control failure, grace exhausted (**default**) |
-| `info` | The main child's exit, and every adopted descendant that died non-zero or by a signal |
-| `debug` | How the child was created, each forward, the grace starting, `-e` remapping, and clean adopted exits |
-
-A clean exit from an adopted descendant is `debug` because a helper finishing is
-routine.
-
-`-Dlog-level` is the loudest level the build can print (`info`);
-`-Ddefault-log-level` is what it prints unasked (`warn`, clamped to the
-ceiling). A runtime request above the ceiling is an error (`exit 1`); this
-includes `ZINIT_LOG_LEVEL`, so a stale `ZINIT_LOG_LEVEL=debug` on a default
-build prevents the container from starting. Rebuild with `-Dlog-level=debug` or
-drop it.
-
-## Exit Status
+### Exit status
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Success, `--help`, `--version` |
-| `1` | Usage or startup error |
-| `126` / `127` | Child found but not executable / not found |
-| otherwise | The child's code, or `128 + N` for signal `N`, `-e` maps a code to `0` |
+| `0` | Success, help or version |
+| `1` | Usage, startup or execution error |
+| `126` / `127` | Workload found but not executable / not found |
+| `70` | Internal panic or handled SEGV/BUS/ILL/FPE in message-only builds |
+| otherwise | The workload's code, or `128 + N` for signal `N`, `-e` maps listed codes to 0 |
 
-## Setups
+The message-only reporter makes one best-effort write through the prepared
+stderr sink. Full or broken pipes and sockets cannot delay its exit, the
+diagnostic may be lost. Regular-file writes retain the filesystem's I/O behavior.
 
-No options are needed as PID 1. The rest are independent and combinable:
+If the cleanup clock fails after the main workload exits, zinit sends SIGKILL
+without waiting for the grace and preserves the workload's mapped exit status.
+
+### Process scope
+
+Forwarding targets the main workload by default. `-g` targets the group created
+at startup, whose PGID is the main workload's initial PID. If group signalling
+fails, zinit logs the failure and does not fall back to signalling the main
+workload. Keep the main workload in that group for consistent forwarding across
+supported kernels and fallback paths.
+
+`-s` reaps orphans that Linux reparents to zinit, including those that change
+group or session. When children remain after the main workload exits, cleanup
+attempts TERM, then KILL if needed at the `-t` grace deadline. Both sends target
+the initial group. Descendants that leave it may survive zinit when it is not
+PID 1. When namespace PID 1 exits, Linux separately kills the remaining namespace
+processes. Use the container runtime to enforce container-wide exit.
+
+Delivery follows Linux permissions and security policy. A denied send is logged,
+supervision continues and retains the workload's eventual exit status. A group
+send may reach only the members zinit has permission to signal. `-p` applies to
+the main workload, Linux may clear it after credential changes or privileged exec.
+
+Standard signals can coalesce. Queued data is preserved where supported,
+fallbacks may forward only the signal, with a warning. SIGCHLD drives reaping,
+KILL/STOP and zinit's own fault signals follow kernel/crash handling.
+
+### Logging
+
+One line per event on stderr. Colour is used only on a terminal, there is no
+timestamp.
+
+| Level | Events |
+| --- | --- |
+| `error` | zinit cannot continue |
+| `warn` | A setup did not take effect, or a limit was reached, default |
+| `info` | The main workload's exit and problematic adopted descendants |
+| `debug` | Signal forwarding, rewrites, grace start and clean adopted exits |
+
+`-Dlog-level` sets the loudest level a build can print, `-Ddefault-log-level`
+sets the unasked level. A runtime request above the ceiling is an error,
+including `ZINIT_LOG_LEVEL`.
+
+## Common setups
+
+No option is required when zinit is PID 1. The rest are independent:
 
 ```bash
-zinit -s -- /usr/bin/my-daemon             # subreaper: adopt orphans, outside
-                                           # PID 1 they otherwise go to the real
-                                           # init, and zinit warns
-zinit -g -- /bin/sh -c "my-server & wait"  # forward to the child's process
-                                           # group, for shells that do not pass
-                                           # them on
-zinit -n -- /usr/bin/my-app                # new session: detach the tty,
-                                           # TSTP/TTIN/TTOU become STOP
-zinit -e 143 -e 130 -- java -jar app.jar   # exit codes that count as success
-zinit -r TERM:INT -- /usr/bin/my-app       # rewrite a forwarded signal
-zinit -r USR1:0 -- /usr/bin/my-app         # ... or drop it
-zinit -p KILL -- /usr/bin/critical-service # signal the child if zinit dies
+zinit -s -- /usr/bin/my-daemon
+zinit -g -- /bin/sh -c "my-server & wait"
+zinit -n -- /usr/bin/my-app
+zinit -e 143 -e 130 -- java -jar app.jar
+zinit -r TERM:INT -- /usr/bin/my-app
+zinit -r USR1:0 -- /usr/bin/my-app
+zinit -p KILL -- /usr/bin/critical-service
 ```
 
-`-n` matters when running by hand, where job control addresses zinit, so add
-`-g` when the workload is itself a shell. `-e` and `-r` are repeatable.
+Use `-g` when the workload is itself a shell that does not pass signals on.
+Use `-s` outside PID 1 when orphaned descendants must be reaped.
 
-## Container Integration
+After starting the workload, zinit changes its own working directory to `/` to
+release its reference to the caller's directory. The workload keeps the original
+directory, including relative commands, PATH entries and file access. If this
+change fails, zinit warns and continues supervising. Other references can still
+prevent a mount from being unmounted.
 
-### The runtime's `--init` hook
+## Containers
 
-Docker and Podman inject an init without touching the image, the binary must be
-static, which the releases are:
+Docker and Podman can use zinit through `--init`:
 
 ```bash
 podman run --init --init-path ~/bin/zinit -it alpine sh
 ```
 
-The runtime appends the workload as arguments, so no `--` is needed, and zinit
-ends up as PID 1.
-
-That `--init-path` is per invocation. To make zinit the runtime's init for every
-container, configure the daemon instead: Podman takes `init = true` and
-`init_path` in `containers.conf`, Docker takes `--init-path` on `dockerd`, or
-`"init-path"` in `daemon.json` (`docker run` has only `--init`). Compose's
-`init: true` then means zinit too — but a daemon-wide init-path applies to
-*every* container on that daemon, so prefer the per-invocation flag or baking
-zinit in.
-
-### Baked into the image
+To make it the entrypoint of an image:
 
 ```dockerfile
-COPY --from=ghcr.io/comixhe/zinit:v0.3.0 /zinit /sbin/zinit
+COPY --from=ghcr.io/comixhe/zinit:<version> /zinit /sbin/zinit
 ENTRYPOINT ["/sbin/zinit", "--"]
 CMD ["/bin/sh"]
 ```
 
-Multi-arch: one Dockerfile covers amd64, arm64 and riscv64, with no
-`ARG TARGETARCH` branching.
-
-### Nix
-
-```bash
-nix build github:ComixHe/zinit
-```
-
-The flake installs the released artifact, not a rebuild: a fixed-output
-derivation checked against `SHA256SUMS`, byte-for-byte the GitHub release. That
-proves what was downloaded, not who published it; see
-[SECURITY.md](SECURITY.md). Set
-`inputs.zinit.inputs.nixpkgs.follows = "nixpkgs";` to avoid a second nixpkgs,
-and use `#zinit-safe` for the safety-checked build:
-
-```nix
-dockerTools.buildImage {
-  name = "my-app";
-  copyToRoot = [ pkgs.zinit ];
-  config.Entrypoint = [ "/bin/zinit" "--" ];
-  config.Cmd = [ "/bin/my-agent" ];
-}
-```
-
-### Kubernetes
-
-There is no `--init-path`, so zinit has to be the entrypoint. **If you build the
-image**, one line:
-
-```dockerfile
-FROM nginx:1.29
-COPY --from=ghcr.io/comixhe/zinit:v0.3.0 /zinit /sbin/zinit
-ENTRYPOINT ["/sbin/zinit", "--", "/docker-entrypoint.sh"]
-```
-
-**If you do not**, mount the artifact as an [image volume] and spell out
-`command`/`args`, which replace the image's `ENTRYPOINT`/`CMD`:
-
-```yaml
-spec:
-  terminationGracePeriodSeconds: 30
-  containers:
-    - name: app
-      image: nginx:1.29
-      command: ["/opt/zinit/zinit", "--", "/docker-entrypoint.sh"]
-      args: ["nginx", "-g", "daemon off;"]
-      volumeMounts: [{ name: zinit, mountPath: /opt/zinit, readOnly: true }]
-  volumes:
-    - name: zinit
-      image: { reference: ghcr.io/comixhe/zinit:v0.3.0 }
-```
-
-- `shareProcessNamespace: true` leaves the sandbox as PID 1, so add `-s`.
-- `securityContext.runAsUser` covers both, pair it with `runAsNonRoot: true` —
-  the check is against the container's own image, which runs as root by default,
-  so `runAsUser` is what satisfies it. Add back the workload's capabilities.
+Kubernetes has no `--init-path`, use zinit as `command`, or mount the image as an
+[image volume]. With `shareProcessNamespace: true`, add `-s`.
 
 [image volume]: https://kubernetes.io/docs/tasks/configure-pod-container/image-volumes/
 
-### Compose
+Compose's `init: true` uses the runtime's init. It uses zinit only when that
+runtime's default init path is zinit. Otherwise zinit runs below that init and
+needs `-s`.
 
-`init: true` uses the runtime's init, so it is zinit only when the runtime's
-default init is zinit (see the hook above). Otherwise that init, not zinit, is
-PID 1, and a zinit below it needs `-s`.
+`-t` bounds descendant cleanup after the main workload exits. It does not bound
+the main workload's response to a stop signal. Set the runtime's stop timeout
+longer than `-t` plus the workload's own stop time.
 
-### Grace period
+Sharing a uid normally avoids needing `CAP_KILL`. Different credentials may need
+that capability in the workload's user namespace, security policy still applies.
+Verify release signatures as described in
+[SECURITY.md](SECURITY.md).
 
-On shutdown zinit sends TERM to the child's group, then KILL once `-t`
-(`--shutdown-timeout`, default 5 s) elapses. The runtime's own stop timeout must
-be **larger**, or the workload is killed before it can shut down:
+## Build options
 
-| Runtime | Knob | Must be |
-| --- | --- | --- |
-| `docker/podman run` | `--stop-timeout` | ≥ `-t` |
-| `docker/podman stop` | `-t/--time` | ≥ `-t` |
-| Compose | `stop_grace_period` | ≥ `-t` |
-| Kubernetes | `terminationGracePeriodSeconds` | ≥ `-t` |
-
-### Unprivileged
-
-zinit needs no capability of its own: it signals and reaps processes of its own
-uid, and re-parenting does not depend on uid. Init and workload only have to
-share a uid:
-
-```yaml
-securityContext: { runAsUser: 1000 }
-```
-
-The artifact sets no `USER` (it would not survive `COPY --from`), so the image
-decides. Add `CAP_KILL` only when the workload runs as another uid.
-
-### Verify
-
-```bash
-cosign verify \
-  --certificate-identity-regexp '^https://github.com/ComixHe/zinit/\.github/workflows/release\.yaml@refs/tags/' \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  ghcr.io/comixhe/zinit@sha256:<index-digest>
-```
-
-## Build Options
-
-| Option | Description |
+| Option | Meaning |
 | --- | --- |
-| `-Doptimize=ReleaseSmall` | Smallest binary, `ReleaseSafe` keeps runtime checks, `ReleaseFast` drops them |
-| `-Dlog-level=<level>` | Loudest level the build can print (`info`), higher levels are compiled out |
-| `-Ddefault-log-level=<level>` | Level printed unasked (`warn`), clamped to the ceiling |
-| `-Dpie=true` | Static PIE, for ASLR on the binary, off by default, non-PIE is ~1.7 kB smaller |
-| `-Dstack-traces=true` | Crash stack traces |
-| `-Dtracing-child=true` | Child waits for SIGUSR1 before `exec` |
-| `-Dtest-coverage=true` | Build tests for kcov into `kcov-output/` |
-| `-Dsize-analysis=true` | Keep symbols in release builds, for `bloaty`/`nm` |
+| `-Doptimize=ReleaseSmall` | Smallest binary, `ReleaseSafe` keeps runtime checks |
+| `-Dlog-level=<level>` | Loudest level the build can print, default `info` |
+| `-Ddefault-log-level=<level>` | Unasked level, default `warn`, clamped to the ceiling |
+| `-Dpie=true` | Static PIE for ASLR, off by default |
+| `-Dstack-traces=<bool>` | Crash stack traces, on except for `ReleaseSmall` |
+| `-Dtracing-child=true` | Workload waits for SIGUSR1 before `exec` |
 
-## How It Works
-
-- **Signals.** Everything forwarded is blocked and read from a `signalfd`; fault
-  signals keep their terminating default and TTIN/TTOU are ignored. Nothing
-  installs a handler for a forwarded signal, so there is no `EINTR` and no
-  async-signal-safety rules; the `-Dtracing-child` handshake waits on the
-  blocked SIGUSR1 with `sigwaitinfo` instead of a handler.
-- **Spawn.** `clone(CLONE_PIDFD)` where available (`fork` otherwise), the child
-  leads its own group (and session with `-n`), and becomes the foreground group
-  on a TTY. It keeps the parent's mask through all of that: the mask is cleared
-  once, immediately before `execve`, so a forwarded signal waits in the queue
-  instead of killing a child that is halfway through its own setup.
-- **Loop.** `poll` the descriptor, forward each signal, then `waitpid(-1,
-  WNOHANG | WUNTRACED | WCONTINUED)` until no reapable child is left; a child
-  that stops or continues is an event too. Only the signal read is bounded, so
-  a signal flood cannot starve the reaper.
-- **Job control.** Outside PID 1, zinit stops itself once the kernel reports the
-  main child stopped, whichever signal stopped it, so a shell sees the job
-  stopped rather than a running init whose child is not running; a stop and a
-  continue seen in the same drain cancel out, and SIGCONT resumes both.
-- **Shutdown.** TERM to the group, KILL when `-t` elapses, one non-blocking
-  sweep, exit — a descendant that ignores TERM cannot hang it.
-
-## Limitations
-
-- **A descendant that leaves the group is out of reach** (`setpgid`/`setsid`),
-  only a cgroup or a PID namespace follows it, and zinit uses neither.
-- **Some signalling races cannot be closed**: a group is signalled only while
-  the kernel can prove it is ours (`waitid(P_PGID)`), and the fallback targets
-  a number rather than a pidfd — a live child leaving the group between the
-  check and the signal, with its id reused in that same microsecond, is missed.
-- **Outside PID 1, zinit stops when the child does**: it stops only after the
-  kernel reports the child stopped; a child that ignores the stop, or exits
-  instead, leaves zinit running. The report and zinit's own SIGSTOP are two
-  syscalls, so a continue arriving in between still leaves zinit stopped. Send
-  SIGCONT to zinit to resume both; sending it only to the child does not resume
-  zinit. As a container's PID 1, zinit cannot stop itself with SIGSTOP: the
-  kernel ignores that signal, so zinit keeps supervising while the workload is
-  stopped.
-- **`-g` follows the child's group, not the one it was born into**: a workload
-  that moves itself into another group has that group signalled, because that
-  is where the kernel resolves the pidfd at the moment of the send.
-- **The grace period is an upper bound**: a descendant that left the group, or
-  is stuck in uninterruptible sleep, outlives it.
-- **If zinit dies, cleanup depends on the environment**: a PID namespace tears
-  everything down; without one, run with `-s` or orphans are never re-parented.
-- **Realtime payloads travel only on the pidfd path**; through `kill` the child
-  gets a plain `SI_USER`. The child always sees zinit as the sender, because the
-  original pid may not exist in its namespace.
-- **SIGCHLD is forced to its default** and restored in the child on exec; an
-  inherited `SIG_IGN` would let the kernel reap the status away.
-- **Only the signalfd is close-on-exec**, other inherited descriptors pass
-  through.
-- **Logging is synchronous**: one `write` per line, no queue, so a stalled sink
-  slows the loop with it.
-
-## Development
-
-```bash
-zig build                              # debug build
-zig build test                         # unit tests
-zig build smoke                        # end-to-end checks against the built binary
-zig build test -Dtest-coverage=true    # kcov into kcov-output/
-zig build run -- /bin/bash
-```
-
-Tests sit at the bottom of each file under a `kcov-exclude-tests` marker, so
-coverage describes the shipped code.
-
-**Tracing the child.** With `-Dtracing-child=true` the child waits for SIGUSR1
-before `exec`, so a debugger can attach and set breakpoints first:
+For debugging the child with `-Dtracing-child=true`:
 
 ```bash
 zig build -Dtracing-child=true -Doptimize=ReleaseSafe
 ZINIT_TRACING_CHILD=ON strace -f -p "$(pgrep zinit)"
 kill -USR1 <child-pid>
 ```
+
+### Crash reports
+
+`ReleaseSmall` uses the message-only crash reporter to keep the binary small. A
+fatal signal prints one line and exits `70`:
+
+```text
+zinit: fatal signal 11 phase=supervise code=1 addr=0x0 at 0x10027a5
+```
+
+For a PIE build (`-Dpie=true`) the line also names `pc`, `load_bias` and
+`elf_pc`, use `elf_pc` for symbolization.
+
+Build the matching symbols and resolve the address offline:
+
+```bash
+zig build -Doptimize=ReleaseSmall symbols
+addr2line -e zig-out/dbg/zinit.dbg 0x10027a5
+```
+
+`zig-out/dbg/zinit` is the stripped binary, `zinit.dbg` is the symbol file.
+`ReleaseSmall` release archives include the matching `<archive>-dbg.tar.gz`,
+use the file from the same release.
+
+To get Zig's full stack traces instead, build with `-Dstack-traces=true`,
+those binaries are larger.
+
+## Limits
+
+- A descendant that leaves the workload's process group, for example with
+  `setpgid` or `setsid`, is outside zinit's reach.
+- `-g` addresses the group associated with the workload, a workload that moves
+  to another group is not reached while its original group still has members.
+- Outside PID 1, zinit stops when the workload stops. Send SIGCONT to zinit to
+  resume both, sending it only to the workload does not resume zinit. As PID 1,
+  zinit cannot stop itself and keeps supervising.
+- The cleanup grace starts after the main workload exits. Escaped descendants
+  and uninterruptible processes can outlive it, and the main workload's own
+  shutdown time is not bounded by `-t`.
+- If zinit dies, cleanup depends on the environment: a PID namespace tears
+  everything down, otherwise use `-s` or orphans are not reparented to zinit.
+- Realtime signal values are preserved when forwarded directly to the main
+  workload. A process-group delivery may lose the value.
+- A stalled regular-file stderr sink can delay signal forwarding, reaping and
+  shutdown. Full nonblocking sinks drop the current log event and may recover
+  on a later event. A failed or partially written log line disables further
+  logging for the rest of the run.
 
 ## License
 
