@@ -80,7 +80,7 @@ pub const Args = struct {
     argv: [*:null]const ?[*:0]const u8,
     envs: [:null]const ?[*:0]const u8,
 
-    const Action = union(enum) {
+    pub const Action = union(enum) {
         run: Args,
         help,
         version,
@@ -438,6 +438,374 @@ pub const Args = struct {
     }
 };
 
+test "Args.parse preserves legal option aliases, overrides and workload arguments" {
+    const Context = struct {
+        fn testOne(_: @This(), smith: *std.testing.Smith) anyerror!void {
+            const seconds = smith.valueRangeAtMost(u64, 0, std.math.maxInt(u64) / std.time.ns_per_s);
+            const exit_a = smith.value(u8);
+            var exit_b = smith.value(u8);
+            if (exit_b == exit_a) exit_b = exit_a +% 1;
+
+            const subreaper = smith.value(bool);
+            const session = smith.value(bool);
+            const group = smith.value(bool);
+            const tracing = smith.value(bool);
+            const with_rewrite = smith.value(bool);
+            const use_flags = smith.value(bool);
+
+            const signal_choices = [_]struct { text: [:0]const u8, value: u32 }{
+                .{ .text = "TERM", .value = @backingInt(Sig.TERM) },
+                .{ .text = "INT", .value = @backingInt(Sig.INT) },
+                .{ .text = "HUP", .value = @backingInt(Sig.HUP) },
+                .{ .text = "USR1", .value = @backingInt(Sig.USR1) },
+            };
+            const signal_index = smith.valueRangeAtMost(u8, 0, signal_choices.len - 1);
+            const signal_choice = signal_choices[signal_index];
+
+            const allows_warn = comptime @as(u8, @backingInt(config.max_log_level)) >= @as(u8, @backingInt(std.log.Level.warn));
+            const log_index = smith.valueRangeAtMost(u8, 0, if (allows_warn) 1 else 0);
+            const log_text: [:0]const u8 = if (log_index == 1) "warn" else "error";
+            const log_level: std.log.Level = if (log_index == 1) .warn else .err;
+
+            var timeout_buf: [32]u8 = undefined;
+            const timeout = try std.mem.printSentinel(&timeout_buf, "{d}", .{seconds}, 0);
+            var exit_a_buf: [4]u8 = undefined;
+            const exit_a_text = try std.mem.printSentinel(&exit_a_buf, "{d}", .{exit_a}, 0);
+            var exit_b_buf: [4]u8 = undefined;
+            const exit_b_text = try std.mem.printSentinel(&exit_b_buf, "{d}", .{exit_b}, 0);
+
+            var payload_buf: [33]u8 = undefined;
+            const n = smith.slice(payload_buf[0..32]);
+            std.mem.replaceScalar(u8, payload_buf[0..n], 0, 'x');
+            payload_buf[n] = 0;
+            const payload = payload_buf[0..n :0];
+            const workload = [_][:0]const u8{ "/workload", "", "two words", "--log-level", "--", payload };
+
+            var env_buf: [4096]u8 = undefined;
+            var fba = std.heap.FixedBufferAllocator.init(&env_buf);
+            var env: std.process.Environ.Map = .init(fba.allocator());
+            try env.put("ZINIT_SHUTDOWN_TIMEOUT", if (use_flags) "invalid-seconds" else timeout);
+            try env.put("ZINIT_LOG_LEVEL", if (use_flags) "invalid-level" else log_text);
+            try env.put("ZINIT_TRACING_CHILD", if (tracing) "ON" else "OFF");
+            const environ: std.process.Environ = .{ .block = try env.createPosixBlock(fba.allocator(), .{}) };
+
+            const forms = [_]struct {
+                timeout: [:0]const u8,
+                signal: [:0]const u8,
+                exit: [:0]const u8,
+                subreaper: [:0]const u8,
+                session: [:0]const u8,
+                group: [:0]const u8,
+            }{
+                .{ .timeout = "-t", .signal = "-p", .exit = "-e", .subreaper = "-s", .session = "-n", .group = "-g" },
+                .{ .timeout = "--shutdown-timeout", .signal = "--signal", .exit = "--expect-exit", .subreaper = "--subreaper", .session = "--new-session", .group = "--forward-group" },
+            };
+
+            for (forms) |form| {
+                var storage: [32]?[*:0]const u8 = undefined;
+                var argv: std.ArrayList(?[*:0]const u8) = .initBuffer(&storage);
+                try argv.appendSliceBounded(&.{
+                    "zinit",         form.signal.ptr, signal_choice.text.ptr,
+                    form.exit.ptr,   exit_a_text.ptr, form.exit.ptr,
+                    exit_b_text.ptr,
+                });
+
+                if (use_flags) try argv.appendSliceBounded(&.{
+                    form.timeout.ptr, timeout.ptr, "--log-level", log_text.ptr,
+                });
+
+                if (subreaper) try argv.appendBounded(form.subreaper.ptr);
+                if (session) try argv.appendBounded(form.session.ptr);
+                if (group) try argv.appendBounded(form.group.ptr);
+                if (with_rewrite) try argv.appendSliceBounded(&.{ "-r", "TERM:INT" });
+                try argv.appendBounded("--");
+
+                for (workload) |arg| try argv.appendBounded(arg.ptr);
+                try argv.appendBounded(null);
+
+                const action = try Args.parse(.{
+                    .args = .{ .vector = @as([*]const [*:0]const u8, @ptrCast(argv.items.ptr))[0 .. argv.items.len - 1] },
+                    .environ = environ,
+                });
+
+                const parsed = switch (action) {
+                    .run => |parsed| parsed,
+                    else => return error.TestUnexpectedResult,
+                };
+
+                try std.testing.expectEqual(seconds * std.time.ns_per_s, parsed.shutdown_timeout_ns);
+                try std.testing.expectEqual(log_level, parsed.log_level);
+                try std.testing.expectEqual(@as(?u32, signal_choice.value), parsed.pdeath_signal);
+                try std.testing.expectEqual(subreaper, parsed.subreaper);
+                try std.testing.expectEqual(session, parsed.new_session);
+                try std.testing.expectEqual(group, parsed.forward_group);
+                try std.testing.expectEqual(tracing, parsed.tracing_child);
+                try std.testing.expectEqual(@as(usize, 2), parsed.expected_exit.count());
+                try std.testing.expect(parsed.expected_exit.isSet(exit_a));
+                try std.testing.expect(parsed.expected_exit.isSet(exit_b));
+
+                if (with_rewrite or session) {
+                    const map = parsed.rewrites.?;
+                    if (with_rewrite) try std.testing.expectEqual(
+                        @as(?u32, @backingInt(Sig.INT)),
+                        map.target(@backingInt(Sig.TERM)),
+                    );
+
+                    if (session) {
+                        try std.testing.expectEqual(
+                            @as(?u32, @backingInt(Sig.STOP)),
+                            map.target(@backingInt(Sig.TSTP)),
+                        );
+                        try std.testing.expectEqual(
+                            @as(?u32, @backingInt(Sig.STOP)),
+                            map.target(@backingInt(Sig.TTOU)),
+                        );
+                        try std.testing.expectEqual(
+                            @as(?u32, @backingInt(Sig.STOP)),
+                            map.target(@backingInt(Sig.TTIN)),
+                        );
+                    }
+                } else {
+                    try std.testing.expect(parsed.rewrites == null);
+                }
+
+                const actual = std.mem.span(parsed.argv);
+                try std.testing.expectEqual(workload.len, actual.len);
+                for (workload, actual) |expected, arg|
+                    try std.testing.expectEqualStrings(expected, std.mem.span(arg.?));
+
+                var env_index: usize = 0;
+                while (environ.block.slice[env_index]) |expected| : (env_index += 1) {
+                    const actual_env = parsed.envs[env_index] orelse return error.TestUnexpectedResult;
+                    try std.testing.expectEqualStrings(std.mem.span(expected), std.mem.span(actual_env));
+                }
+
+                try std.testing.expect(parsed.envs[env_index] == null);
+            }
+        }
+    };
+
+    return std.testing.fuzz(Context{}, Context.testOne, .{
+        .corpus = &.{ &@as([128]u8, @splat(0)), &@as([128]u8, @splat(0xff)), "legal argv and environment" },
+    });
+}
+
+const EnvPair = struct {
+    key: []const u8,
+    value: []const u8,
+};
+
+const TestInput = struct {
+    argv_storage: [32]?[*:0]const u8 = undefined,
+    env_buf: [4096]u8 = undefined,
+
+    fn parse(
+        self: *TestInput,
+        argv: []const [:0]const u8,
+        env_pairs: []const EnvPair,
+    ) !Args.Action {
+        var fba = std.heap.FixedBufferAllocator.init(&self.env_buf);
+        var env_map: std.process.Environ.Map = .init(fba.allocator());
+        for (env_pairs) |pair| try env_map.put(pair.key, pair.value);
+
+        for (argv, 0..) |arg, i| self.argv_storage[i] = arg.ptr;
+        self.argv_storage[argv.len] = null;
+
+        return Args.parse(.{
+            .args = .{
+                .vector = @as(
+                    [*]const [*:0]const u8,
+                    @ptrCast(self.argv_storage[0..argv.len :null].ptr),
+                )[0..argv.len],
+            },
+            .environ = .{
+                .block = try env_map.createPosixBlock(fba.allocator(), .{}),
+            },
+        });
+    }
+};
+
+fn expectTag(action: Args.Action, comptime tag: std.meta.Tag(Args.Action)) !void {
+    if (std.meta.activeTag(action) != tag) return error.TestUnexpectedResult;
+}
+
+fn expectRun(action: Args.Action) !Args {
+    return switch (action) {
+        .run => |parsed| parsed,
+        else => error.TestUnexpectedResult,
+    };
+}
+
+test "Args.parse contract: actions and defaults" {
+    var input: TestInput = .{};
+
+    try std.testing.expectError(ConfigError.MissingCommand, input.parse(&.{"zinit"}, &.{}));
+    try expectTag(try input.parse(&.{ "zinit", "-h" }, &.{}), .help);
+    try expectTag(try input.parse(&.{ "zinit", "--help" }, &.{}), .help);
+    try expectTag(try input.parse(&.{ "zinit", "-V" }, &.{}), .version);
+    try expectTag(try input.parse(&.{ "zinit", "--version" }, &.{}), .version);
+
+    try std.testing.expectError(ConfigError.InvalidParams, input.parse(&.{ "zinit", "-h", "-V" }, &.{}));
+    try std.testing.expectError(ConfigError.MissingCommand, input.parse(&.{ "zinit", "--" }, &.{}));
+    try std.testing.expectError(ConfigError.MissingCommand, input.parse(&.{ "zinit", "-t", "1" }, &.{}));
+
+    const parsed = try expectRun(try input.parse(&.{ "zinit", "/bin/true" }, &.{}));
+    try std.testing.expectEqual(@as(u64, 5 * std.time.ns_per_s), parsed.shutdown_timeout_ns);
+    try std.testing.expectEqual(
+        @as(u8, @backingInt(config.default_log_level)),
+        @as(u8, @backingInt(parsed.log_level)),
+    );
+
+    try std.testing.expect(parsed.pdeath_signal == null);
+    try std.testing.expect(!parsed.subreaper);
+    try std.testing.expect(!parsed.new_session);
+    try std.testing.expect(!parsed.forward_group);
+    try std.testing.expectEqual(config.tracing_child, parsed.tracing_child);
+    try std.testing.expect(parsed.rewrites == null);
+    try std.testing.expectEqual(@as(usize, 0), parsed.expected_exit.count());
+    try std.testing.expectEqualStrings("/bin/true", std.mem.span(parsed.argv[0].?));
+    try std.testing.expect(parsed.argv[1] == null);
+}
+
+test "Args.parse contract: rejects malformed options" {
+    var input: TestInput = .{};
+    const cases = [_]struct {
+        argv: []const [:0]const u8,
+        err: ConfigError,
+    }{
+        .{ .argv = &.{ "zinit", "--unknown" }, .err = ConfigError.InvalidParams },
+        .{ .argv = &.{ "zinit", "-x" }, .err = ConfigError.InvalidParams },
+        .{ .argv = &.{ "zinit", "--log-level=debug", "/bin/true" }, .err = ConfigError.InvalidParams },
+        .{ .argv = &.{ "zinit", "-t" }, .err = ConfigError.InvalidParams },
+        .{ .argv = &.{ "zinit", "-p" }, .err = ConfigError.InvalidParams },
+        .{ .argv = &.{ "zinit", "--log-level" }, .err = ConfigError.InvalidParams },
+        .{ .argv = &.{ "zinit", "-r" }, .err = ConfigError.InvalidRewrite },
+        .{ .argv = &.{ "zinit", "-e" }, .err = ConfigError.InvalidExitCode },
+        .{ .argv = &.{ "zinit", "-t", "1", "-t", "2", "/bin/true" }, .err = ConfigError.InvalidParams },
+        .{ .argv = &.{ "zinit", "-p", "TERM", "-p", "INT", "/bin/true" }, .err = ConfigError.InvalidParams },
+        .{ .argv = &.{ "zinit", "--log-level", "warn", "--log-level", "info", "/bin/true" }, .err = ConfigError.InvalidParams },
+        .{ .argv = &.{ "zinit", "-t", "soon", "/bin/true" }, .err = ConfigError.InvalidParams },
+        .{ .argv = &.{ "zinit", "-t", "-1", "/bin/true" }, .err = ConfigError.InvalidParams },
+        .{ .argv = &.{ "zinit", "-t", "18446744073709551616", "/bin/true" }, .err = ConfigError.InvalidParams },
+        .{ .argv = &.{ "zinit", "-t", "18446744074", "/bin/true" }, .err = ConfigError.InvalidParams },
+        .{ .argv = &.{ "zinit", "-p", "0", "/bin/true" }, .err = ConfigError.InvalidSignal },
+        .{ .argv = &.{ "zinit", "-p", "SIGRTMIN", "/bin/true" }, .err = ConfigError.InvalidSignal },
+        .{ .argv = &.{ "zinit", "-p", "64", "/bin/true" }, .err = ConfigError.InvalidSignal },
+        .{ .argv = &.{ "zinit", "--log-level", "loud", "/bin/true" }, .err = ConfigError.InvalidParams },
+        .{ .argv = &.{ "zinit", "-e", "256", "/bin/true" }, .err = ConfigError.InvalidExitCode },
+        .{ .argv = &.{ "zinit", "-e", "-1", "/bin/true" }, .err = ConfigError.InvalidExitCode },
+        .{ .argv = &.{ "zinit", "-r", "TERM", "/bin/true" }, .err = ConfigError.InvalidRewrite },
+        .{ .argv = &.{ "zinit", "-r", "TERM:", "/bin/true" }, .err = ConfigError.InvalidParams },
+        .{ .argv = &.{ "zinit", "-r", "TERM:INT", "-r", "INT:TERM", "/bin/true" }, .err = ConfigError.CycleRewrite },
+    };
+
+    for (cases) |case| try std.testing.expectError(case.err, input.parse(case.argv, &.{}));
+}
+
+test "Args.parse contract: environment values and precedence" {
+    var input: TestInput = .{};
+
+    const from_env = try expectRun(try input.parse(&.{ "zinit", "/bin/true" }, &.{
+        .{ .key = "ZINIT_LOG_LEVEL", .value = "warn" },
+        .{ .key = "ZINIT_SHUTDOWN_TIMEOUT", .value = "7" },
+        .{ .key = "ZINIT_SUBREAPER", .value = "1" },
+        .{ .key = "ZINIT_TRACING_CHILD", .value = "maybe" },
+    }));
+
+    try std.testing.expectEqual(std.log.Level.warn, from_env.log_level);
+    try std.testing.expectEqual(@as(u64, 7 * std.time.ns_per_s), from_env.shutdown_timeout_ns);
+    try std.testing.expect(from_env.subreaper);
+    try std.testing.expectEqual(config.tracing_child, from_env.tracing_child);
+
+    try std.testing.expectError(ConfigError.InvalidParams, input.parse(&.{ "zinit", "/bin/true" }, &.{
+        .{ .key = "ZINIT_LOG_LEVEL", .value = "loud" },
+    }));
+
+    try std.testing.expectError(ConfigError.InvalidParams, input.parse(&.{ "zinit", "/bin/true" }, &.{
+        .{ .key = "ZINIT_SHUTDOWN_TIMEOUT", .value = "soon" },
+    }));
+
+    try std.testing.expectError(ConfigError.InvalidParams, input.parse(&.{ "zinit", "/bin/true" }, &.{
+        .{ .key = "ZINIT_SHUTDOWN_TIMEOUT", .value = "18446744074" },
+    }));
+
+    const overridden = try expectRun(try input.parse(&.{ "zinit", "-t", "1", "--log-level", "error", "/bin/true" }, &.{
+        .{ .key = "ZINIT_LOG_LEVEL", .value = "loud" },
+        .{ .key = "ZINIT_SHUTDOWN_TIMEOUT", .value = "soon" },
+    }));
+
+    try std.testing.expectEqual(std.log.Level.err, overridden.log_level);
+    try std.testing.expectEqual(@as(u64, std.time.ns_per_s), overridden.shutdown_timeout_ns);
+}
+
+test "Args.parse contract: rewrites and new-session defaults" {
+    var input: TestInput = .{};
+
+    const term = @backingInt(Sig.TERM);
+    const int = @backingInt(Sig.INT);
+    const hup = @backingInt(Sig.HUP);
+    const usr1 = @backingInt(Sig.USR1);
+    const tstp = @backingInt(Sig.TSTP);
+    const ttou = @backingInt(Sig.TTOU);
+    const ttin = @backingInt(Sig.TTIN);
+    const stop = @backingInt(Sig.STOP);
+
+    const single = try expectRun(try input.parse(&.{ "zinit", "-r", "TERM:INT", "/bin/true" }, &.{}));
+    try std.testing.expectEqual(@as(?u32, int), single.rewrites.?.target(term));
+
+    const drop = try expectRun(try input.parse(&.{ "zinit", "-r", "TERM:0", "/bin/true" }, &.{}));
+    try std.testing.expectEqual(@as(?u32, 0), drop.rewrites.?.target(term));
+
+    const many = try expectRun(try input.parse(&.{ "zinit", "-r", "TERM:INT", "-r", "HUP:USR1", "/bin/true" }, &.{}));
+    try std.testing.expectEqual(@as(?u32, int), many.rewrites.?.target(term));
+    try std.testing.expectEqual(@as(?u32, usr1), many.rewrites.?.target(hup));
+
+    const session = try expectRun(try input.parse(&.{ "zinit", "-n", "/bin/true" }, &.{}));
+    try std.testing.expectEqual(@as(?u32, stop), session.rewrites.?.target(tstp));
+    try std.testing.expectEqual(@as(?u32, stop), session.rewrites.?.target(ttou));
+    try std.testing.expectEqual(@as(?u32, stop), session.rewrites.?.target(ttin));
+
+    const custom = try expectRun(try input.parse(&.{ "zinit", "-n", "-r", "TSTP:TERM", "/bin/true" }, &.{}));
+    try std.testing.expectEqual(@as(?u32, term), custom.rewrites.?.target(tstp));
+    try std.testing.expectEqual(@as(?u32, stop), custom.rewrites.?.target(ttou));
+    try std.testing.expectEqual(@as(?u32, stop), custom.rewrites.?.target(ttin));
+}
+
+test "Args.parse contract: boundaries and workload argv" {
+    var input: TestInput = .{};
+
+    const max_seconds = std.math.maxInt(u64) / std.time.ns_per_s;
+    const timeout = try expectRun(try input.parse(&.{ "zinit", "-t", "18446744073", "/bin/true" }, &.{}));
+    try std.testing.expectEqual(max_seconds * std.time.ns_per_s, timeout.shutdown_timeout_ns);
+
+    const exits = try expectRun(try input.parse(&.{ "zinit", "-e", "0", "-e", "255", "/bin/true" }, &.{}));
+    try std.testing.expectEqual(@as(usize, 2), exits.expected_exit.count());
+    try std.testing.expect(exits.expected_exit.isSet(0));
+    try std.testing.expect(exits.expected_exit.isSet(255));
+    try std.testing.expect(!exits.expected_exit.isSet(1));
+
+    const short_signal = try expectRun(try input.parse(&.{ "zinit", "-p", "TERM", "/bin/true" }, &.{}));
+    const long_signal = try expectRun(try input.parse(&.{ "zinit", "-p", "SIGTERM", "/bin/true" }, &.{}));
+    try std.testing.expectEqual(short_signal.pdeath_signal, long_signal.pdeath_signal);
+
+    const workload = try expectRun(try input.parse(&.{ "zinit", "--", "", "two words", "--version" }, &.{}));
+    try std.testing.expectEqualStrings("", std.mem.span(workload.argv[0].?));
+    try std.testing.expectEqualStrings("two words", std.mem.span(workload.argv[1].?));
+    try std.testing.expectEqualStrings("--version", std.mem.span(workload.argv[2].?));
+    try std.testing.expect(workload.argv[3] == null);
+
+    const first_non_option = try expectRun(try input.parse(&.{ "zinit", "-t", "1", "/bin/true" }, &.{}));
+    try std.testing.expectEqualStrings("/bin/true", std.mem.span(first_non_option.argv[0].?));
+    try std.testing.expect(first_non_option.argv[1] == null);
+}
+
+test "Args.parse contract: build log-level ceiling" {
+    if (comptime @as(u8, @backingInt(config.max_log_level)) >= @as(u8, @backingInt(std.log.Level.debug))) return;
+
+    var input: TestInput = .{};
+    try std.testing.expectError(ConfigError.InvalidParams, input.parse(&.{ "zinit", "--log-level", "debug", "/bin/true" }, &.{}));
+}
+
 test "Args.parse never panics on arbitrary argv and environment" {
     const Context = struct {
         fn testOne(_: @This(), smith: *std.testing.Smith) anyerror!void {
@@ -513,8 +881,6 @@ test "Args.parse never panics on arbitrary argv and environment" {
 
     return std.testing.fuzz(Context{}, Context.testOne, .{
         .corpus = &.{
-            // fuzz_input.slice encodes Smith's little-endian length prefix.
-            // Empty tokens exceed argv capacity; keep a slot for the NULL terminator.
             fuzz_input.slice(&@as([80]u8, @splat(0))),
             fuzz_input.slice("-t\x0031"),
             fuzz_input.slice("--log-level\x00debug"),
