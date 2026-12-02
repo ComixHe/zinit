@@ -152,8 +152,8 @@ Environment variables:
 | otherwise | The workload's code, or `128 + N` for signal `N`, `-e` maps listed codes to 0 |
 
 The message-only reporter makes one best-effort write through the prepared
-stderr sink. Full or broken pipes and sockets cannot delay its exit, the
-diagnostic may be lost. Regular-file writes retain the filesystem's I/O behavior.
+stderr sink and never retries. A full sink drops the diagnostic instead of
+delaying the exit, see [Logging](#logging).
 
 If the cleanup clock fails after the main workload exits, zinit sends SIGKILL
 without waiting for the grace and preserves the workload's mapped exit status.
@@ -184,8 +184,14 @@ KILL/STOP and zinit's own fault signals follow kernel/crash handling.
 
 ### Logging
 
-One line per event on stderr. Colour is used only on a terminal, there is no
+One line per event on stderr. Color is used only on a terminal, no
 timestamp.
+
+zinit does not change stderr's open flags. Writes to pipes, FIFOs and ttys are
+non-blocking: a full sink drops the event, and a later event may recover.
+Sockets are non-blocking too, while regular files keep the filesystem's I/O
+behavior and can delay the process. A failed or partially written log line
+disables further logging for the rest of the run.
 
 | Level | Events |
 | --- | --- |
@@ -284,7 +290,9 @@ zinit: fatal signal 11 phase=supervise code=1 addr=0x0 at 0x10027a5
 ```
 
 For a PIE build (`-Dpie=true`) the line also names `pc`, `load_bias` and
-`elf_pc`, use `elf_pc` for symbolization.
+`elf_pc`, use `elf_pc` for symbolization. A line ending in `external` means the
+fault was outside the main image, and a line with `bias=unknown` means the load
+bias could not be established, so the reported `pc` is not a link-time address.
 
 Build the matching symbols and resolve the address offline:
 
@@ -292,6 +300,9 @@ Build the matching symbols and resolve the address offline:
 zig build -Doptimize=ReleaseSmall symbols
 addr2line -e zig-out/dbg/zinit.dbg 0x10027a5
 ```
+
+The message-only handler exits with `70` instead of re-raising the signal, so
+it does not produce a kernel core dump.
 
 `zig-out/dbg/zinit` is the stripped binary, `zinit.dbg` is the symbol file.
 `ReleaseSmall` release archives include the matching `<archive>-dbg.tar.gz`,
@@ -316,10 +327,10 @@ those binaries are larger.
   everything down, otherwise use `-s` or orphans are not reparented to zinit.
 - Realtime signal values are preserved when forwarded directly to the main
   workload. A process-group delivery may lose the value.
-- A stalled regular-file stderr sink can delay signal forwarding, reaping and
-  shutdown. Full nonblocking sinks drop the current log event and may recover
-  on a later event. A failed or partially written log line disables further
-  logging for the rest of the run.
+- Logging and the message-only crash report are best-effort, [Logging](#logging)
+  describes when a sink drops instead of blocking. A stalled regular file can
+  still delay logging, signal forwarding, reaping and shutdown: there is no
+  in-process way to bound a slow regular file.
 
 ## License
 

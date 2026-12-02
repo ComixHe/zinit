@@ -13,6 +13,7 @@ test {
     _ = @import("str.zig");
     _ = @import("rewrite.zig");
     _ = @import("fmt.zig");
+    _ = @import("crash.zig");
     _ = @import("wait.zig");
     _ = @import("workload.zig");
 }

@@ -11,14 +11,16 @@ const lib = @import("zinit");
 
 const log = lib.log;
 const Sig = lib.signal.Sig;
-const Args = lib.args.Args;
+const Args = lib.Args;
 const supervisor = lib.supervisor;
 
 const config = @import("config");
 const stack_traces = config.stack_traces;
 
+const default_signal_stack_size = (std.Options{}).signal_stack_size;
+
 pub const std_options: std.Options = .{
-    .signal_stack_size = null,
+    .signal_stack_size = if (stack_traces) default_signal_stack_size else null,
     .networking = false,
     .enable_segfault_handler = stack_traces,
 };
@@ -26,7 +28,6 @@ pub const std_options: std.Options = .{
 /// Debug builds need std.debug's Io, release builds carry it only when stack
 /// traces are enabled, which `ReleaseSmall` is not.
 const debug_io_enabled = stack_traces or builtin.mode == .debug;
-
 pub const std_options_debug_threaded_io: ?*std.Io.Threaded = if (debug_io_enabled)
     std.Io.Threaded.global_single_threaded
 else
@@ -39,14 +40,7 @@ else
 
 fn minimalPanic(msg: []const u8, _: ?*std.lang.StackTrace, _: ?usize) noreturn {
     @branchHint(.cold);
-    const prefix = "zinit panic: ";
-    const iov = [_]std.posix.iovec_const{
-        .{ .base = prefix, .len = prefix.len },
-        .{ .base = msg.ptr, .len = msg.len },
-        .{ .base = "\n", .len = 1 },
-    };
-
-    lib.crash.writeAndExit(&iov, false);
+    lib.crash.writeAndExit(lib.Sink.init(std.os.linux.STDERR_FILENO), "zinit panic: ", msg, "\n");
 }
 
 const ParsedBehavior = union(enum) {
@@ -57,7 +51,7 @@ const ParsedBehavior = union(enum) {
 fn run(args: Args, ctx: lib.io.Context) u8 {
     log.setRuntimeLevel(args.log_level);
 
-    // These signals terminate or are ignored; installed crash handlers never
+    // These signals terminate or are ignored, installed crash handlers never
     // return. Source relies on this mask to rule out EINTR during supervision.
     const unblocked_sigs = [_]Sig{ .ABRT, .BUS, .FPE, .ILL, .SEGV, .SYS, .TRAP };
     const signal_config = lib.signalfd.Config.install(&unblocked_sigs) catch {
@@ -152,12 +146,15 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         .err = std.os.linux.STDERR_FILENO,
     };
 
-    log.init(ctx.err) catch unreachable;
+    const log_sink = lib.Sink.init(ctx.err);
+    log.init(log_sink) catch unreachable;
 
     // Without std.debug's crash reporter, install the minimal one so a fault
-    // still names the program counter; the address is symbolized offline.
+    // still names the program counter, the address is symbolized offline.
+    // The handler keeps its own descriptor, the logger keeps the original.
     if (comptime !stack_traces) {
-        if (lib.crash.install(config.pie)) |errno| {
+        const fatal = log_sink.duplicate() orelse log_sink;
+        if (lib.crash.install(config.pie, fatal)) |errno| {
             log.err("unable to install crash reporter: {e}", .{errno});
             return 1;
         }
