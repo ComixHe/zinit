@@ -10,7 +10,7 @@
 # so other images get an init without vendoring the tarball themselves, and
 # without needing an emulator for their target architecture.
 
-FROM --platform=$BUILDPLATFORM alpine:3@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS pack
+FROM --platform=$BUILDPLATFORM alpine:3@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS pack
 ARG VERSION
 ARG TARGETARCH
 ARG MODE=ReleaseSmall
